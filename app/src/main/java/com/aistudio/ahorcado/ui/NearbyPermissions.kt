@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
@@ -43,19 +44,33 @@ fun hasNearbyPermissions(context: Context): Boolean =
 
 /**
  * Devuelve una acción que pide los permisos de Nearby y ejecuta [onGranted]
- * solo cuando están todos otorgados. Usa el valor más reciente de [onGranted]
+ * solo cuando están todos otorgados. Usa el valor más reciente de los callbacks
  * para no capturar estado viejo.
+ *
+ * [onDenied] se invoca cuando el usuario rechaza o el sistema no devuelve nada,
+ * para que la pantalla pueda explicar qué falta en vez de quedarse en silencio.
  */
 @Composable
-fun rememberNearbyPermissionRequest(onGranted: () -> Unit): () -> Unit {
+fun rememberNearbyPermissionRequest(
+    onDenied: () -> Unit = {},
+    onGranted: () -> Unit,
+): () -> Unit {
     val context = LocalContext.current
     val latestOnGranted by rememberUpdatedState(onGranted)
+    val latestOnDenied by rememberUpdatedState(onDenied)
 
     val launcher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
     ) { results ->
         if (results.values.all { it }) {
             latestOnGranted()
+        } else {
+            latestOnDenied()
+            Toast.makeText(
+                context,
+                "Se necesitan permisos de Dispositivos Cercanos y Ubicación para buscar o crear salas.",
+                Toast.LENGTH_LONG,
+            ).show()
         }
     }
 

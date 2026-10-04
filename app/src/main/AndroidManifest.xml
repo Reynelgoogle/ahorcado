@@ -26,9 +26,13 @@
         android:label="@string/app_name"
         android:supportsRtl="true"
         android:theme="@style/Theme.AhorcadoP2P">
+        <!-- configChanges: el juego es por turnos y la ronda vive en el repositorio,
+             no en la Activity. Rotar no debe reiniciar la UI ni perder el teclado
+             abierto ni el temporizador visible. -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|layoutDirection"
             android:theme="@style/Theme.AhorcadoP2P">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

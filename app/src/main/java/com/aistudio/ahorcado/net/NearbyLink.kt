@@ -1,8 +1,13 @@
 package com.aistudio.ahorcado.net
 
+import android.bluetooth.BluetoothManager
 import android.content.Context
+import android.location.LocationManager
 import android.os.SystemClock
 import android.util.Log
+import com.google.android.gms.common.ConnectionResult
+import com.google.android.gms.common.GoogleApiAvailability
+import com.google.android.gms.common.api.ApiException
 import com.google.android.gms.nearby.Nearby
 import com.google.android.gms.nearby.connection.AdvertisingOptions
 import com.google.android.gms.nearby.connection.ConnectionInfo
@@ -16,6 +21,8 @@ import com.google.android.gms.nearby.connection.Payload
 import com.google.android.gms.nearby.connection.PayloadCallback
 import com.google.android.gms.nearby.connection.PayloadTransferUpdate
 import com.google.android.gms.nearby.connection.Strategy
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * Envoltorio de Nearby Connections (estrategia P2P_STAR).
@@ -51,6 +58,11 @@ object NearbyLink {
         data class EndpointLost(val endpointId: String) : LinkEvent
     }
 
+    sealed interface StartResult {
+        object Ok : StartResult
+        data class Err(val reason: String) : StartResult
+    }
+
     /** Suscriptor único (el repositorio). Se invoca en hilos de Nearby: no bloquear. */
     var listener: ((LinkEvent) -> Unit)? = null
 
@@ -73,6 +85,62 @@ object NearbyLink {
             Log.e(TAG, "ConnectionsClient no disponible", e)
             null
         }
+    }
+
+    /**
+     * Comprueba si los requisitos del sistema (Bluetooth, GPS/Ubicación y Google Play Services)
+     * están activos en el dispositivo antes de iniciar Nearby Connections.
+     */
+    fun checkPrerequisites(context: Context): StartResult {
+        // 1. Comprobar Google Play Services
+        try {
+            val availability = GoogleApiAvailability.getInstance()
+            val resultCode = availability.isGooglePlayServicesAvailable(context)
+            if (resultCode != ConnectionResult.SUCCESS) {
+                return StartResult.Err("Servicios de Google Play no disponibles o desactualizados en este teléfono.")
+            }
+        } catch (e: Throwable) {
+            Log.e(TAG, "isGooglePlayServicesAvailable", e)
+        }
+
+        // 2. Comprobar si la Ubicación (GPS) está activa en el teléfono
+        try {
+            val locationManager = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
+            val isGpsOn = locationManager?.isProviderEnabled(LocationManager.GPS_PROVIDER) == true
+            val isNetworkLocOn = locationManager?.isProviderEnabled(LocationManager.NETWORK_PROVIDER) == true
+            if (!isGpsOn && !isNetworkLocOn) {
+                return StartResult.Err("Activa la Ubicación (GPS) en tu teléfono para encontrar/crear salas.")
+            }
+        } catch (e: Throwable) {
+            Log.e(TAG, "checkLocation", e)
+        }
+
+        // 3. Comprobar si el Bluetooth está activo
+        try {
+            val bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+            val adapter = bluetoothManager?.adapter
+            if (adapter == null || !adapter.isEnabled) {
+                return StartResult.Err("Activa el Bluetooth en tu teléfono para conectar con la sala.")
+            }
+        } catch (e: Throwable) {
+            Log.e(TAG, "checkBluetooth", e)
+        }
+
+        return StartResult.Ok
+    }
+
+    private fun parseException(e: Exception): String {
+        if (e is ApiException) {
+            return when (e.statusCode) {
+                8034 -> "Activa la Ubicación (GPS) en tu teléfono para encontrar salas."
+                8030, 8035 -> "Activa el Bluetooth y el Wi-Fi en tu teléfono."
+                8001 -> "Faltan permisos de dispositivos cercanos. Otórgalos en Ajustes."
+                8002 -> "Ya hay una búsqueda de salas activa."
+                16, 17 -> "Servicios de Google Play no disponibles o requieren actualización."
+                else -> "Error en red local (${e.statusCode}): revisa Bluetooth y Ubicación."
+            }
+        }
+        return "No se pudo conectar: ${e.localizedMessage ?: "error en servicios Nearby"}"
     }
 
     // ---------------- callbacks ----------------
@@ -151,53 +219,82 @@ object NearbyLink {
     // ---------------- API ----------------
 
     /**
-     * Empieza a anunciarse como sala. Devuelve false si Play Services no está.
+     * Empieza a anunciarse como sala.
      */
-    fun startHosting(context: Context, nickname: String): Boolean {
+    fun startHosting(context: Context, nickname: String): StartResult {
+        val check = checkPrerequisites(context)
+        if (check is StartResult.Err) return check
+
         return try {
             this.nickname = nickname
-            val c = getClient(context) ?: return false
-            // Limpia cualquier estado previo sin matar al listener.
+            val c = getClient(context) ?: return StartResult.Err("Servicios de Google Play no disponibles en este teléfono.")
             runCatching { c.stopDiscovery() }
+
             val opts = AdvertisingOptions.Builder().setStrategy(STRATEGY).build()
-            var ok = false
-            val latch = java.util.concurrent.CountDownLatch(1)
+            var errorMsg: String? = null
+            val latch = CountDownLatch(1)
+
             c.startAdvertising(nickname, SERVICE_ID, lifecycleCallback, opts)
-                .addOnSuccessListener { ok = true; latch.countDown() }
-                .addOnFailureListener { e ->
-                    Log.e(TAG, "startAdvertising", e)
+                .addOnSuccessListener {
                     latch.countDown()
                 }
-            latch.await(8, java.util.concurrent.TimeUnit.SECONDS)
-            ok
+                .addOnFailureListener { e ->
+                    Log.e(TAG, "startAdvertising failure", e)
+                    errorMsg = parseException(e)
+                    latch.countDown()
+                }
+
+            val completed = latch.await(8, TimeUnit.SECONDS)
+            if (!completed) {
+                StartResult.Err("Tiempo de espera agotado al crear la sala.")
+            } else if (errorMsg != null) {
+                StartResult.Err(errorMsg)
+            } else {
+                StartResult.Ok
+            }
         } catch (e: Throwable) {
             Log.e(TAG, "startHosting", e)
-            false
+            StartResult.Err("No se pudo crear la sala: ${e.localizedMessage}")
         }
     }
 
     /**
-     * Empieza a buscar salas. Devuelve false si Play Services no está.
+     * Empieza a buscar salas.
      */
-    fun startDiscovering(context: Context, nickname: String): Boolean {
+    fun startDiscovering(context: Context, nickname: String): StartResult {
+        val check = checkPrerequisites(context)
+        if (check is StartResult.Err) return check
+
         return try {
             this.nickname = nickname
-            val c = getClient(context) ?: return false
+            val c = getClient(context) ?: return StartResult.Err("Servicios de Google Play no disponibles en este teléfono.")
             runCatching { c.stopAdvertising() }
+
             val opts = DiscoveryOptions.Builder().setStrategy(STRATEGY).build()
-            var ok = false
-            val latch = java.util.concurrent.CountDownLatch(1)
+            var errorMsg: String? = null
+            val latch = CountDownLatch(1)
+
             c.startDiscovery(SERVICE_ID, discoveryCallback, opts)
-                .addOnSuccessListener { ok = true; latch.countDown() }
-                .addOnFailureListener { e ->
-                    Log.e(TAG, "startDiscovery", e)
+                .addOnSuccessListener {
                     latch.countDown()
                 }
-            latch.await(8, java.util.concurrent.TimeUnit.SECONDS)
-            ok
+                .addOnFailureListener { e ->
+                    Log.e(TAG, "startDiscovery failure", e)
+                    errorMsg = parseException(e)
+                    latch.countDown()
+                }
+
+            val completed = latch.await(8, TimeUnit.SECONDS)
+            if (!completed) {
+                StartResult.Err("Tiempo de espera agotado al buscar salas.")
+            } else if (errorMsg != null) {
+                StartResult.Err(errorMsg)
+            } else {
+                StartResult.Ok
+            }
         } catch (e: Throwable) {
             Log.e(TAG, "startDiscovering", e)
-            false
+            StartResult.Err("No se pudieron buscar salas: ${e.localizedMessage}")
         }
     }
 

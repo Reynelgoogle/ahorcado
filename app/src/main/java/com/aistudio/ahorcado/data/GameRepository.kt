@@ -1,7 +1,6 @@
 package com.aistudio.ahorcado.data
 
 import android.content.Context
-import android.os.SystemClock
 import android.util.Log
 import com.aistudio.ahorcado.domain.logic.HangmanEngine
 import com.aistudio.ahorcado.domain.logic.HangmanEngine.MAX_PLAYERS
@@ -57,6 +56,15 @@ object GameRepository {
         data object HostGone : UiEvent
     }
 
+    /** Fase de búsqueda de salas, para pintar el lobby en vez de un spinner infinito. */
+    sealed interface ScanStatus {
+        data object Idle : ScanStatus
+        data object Searching : ScanStatus
+        data class Error(val reason: String) : ScanStatus
+        /** Se pidió la conexión pero el host no respondió. */
+        data class Connecting(val endpointId: String) : ScanStatus
+    }
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private val _mode = MutableStateFlow(NetMode.OFFLINE)
@@ -77,8 +85,20 @@ object GameRepository {
     private val _foundHosts = MutableStateFlow<List<FoundHost>>(emptyList())
     val foundHosts: StateFlow<List<FoundHost>> = _foundHosts.asStateFlow()
 
+    private val _scanStatus = MutableStateFlow<ScanStatus>(ScanStatus.Idle)
+    val scanStatus: StateFlow<ScanStatus> = _scanStatus.asStateFlow()
+
     /** Palabra secreta: solo existe en el host / modo offline. Nunca viaja en claro. */
     private var secret: String = ""
+
+    /**
+     * Reloj monótono local del turno actual. Cada dispositivo lo recalcula a
+     * partir de los milisegundos restantes que envía el host, así la cuenta
+     * regresiva no depende de que los relojes de pared coincidan.
+     */
+    private var turnEndsAtElapsed: Long = 0L
+
+    private var turnTotalMs: Long = TURN_SECONDS * 1000L
 
     /** Solo host: extremo de red -> id de jugador (verificación de identidad). */
     private val endpointToPid = mutableMapOf<String, String>()
@@ -94,18 +114,45 @@ object GameRepository {
     private fun newId(): String = UUID.randomUUID().toString()
     private fun authoritative(): Boolean = mode == NetMode.HOST || mode == NetMode.OFFLINE
 
-    /** Patrón enmascarado "C_S_": información pública, no filtra la palabra. */
+    /**
+     * Patrón enmascarado "C_S_": información pública, no filtra la palabra.
+     * Los espacios se conservan para que "PAPA NOEL" no se muestre como una
+     * tirada de 9 casillas sin separación.
+     */
     private fun patternFor(secretWord: String, revealed: Set<Char>): String =
-        secretWord.map { if (it in revealed) it else '_' }.joinToString("")
+        secretWord.map { ch -> if (ch == ' ' || ch in revealed) ch else '_' }.joinToString("")
+
+    /**
+     * Segundos que le quedan al turno actual en ESTE dispositivo, calculados con
+     * el reloj monótono local. Devuelve [turnTotalMs] cuando no hay turno.
+     */
+    fun turnRemainingSec(): Int {
+        if (_public.value.phase != GamePhase.PLAYING) return 0
+        val left = turnEndsAtElapsed - android.os.SystemClock.elapsedRealtime()
+        return ((left + 999L) / 1000L).coerceIn(0L, turnTotalMs / 1000L).toInt()
+    }
+
+    /** Recalcula el reloj local del turno a partir de un estado recibido o emitido. */
+    private fun armLocalClock(state: PublicState) {
+        turnTotalMs = state.turnDurationMs.coerceAtLeast(1L)
+        val remainingMs = if (state.turnDeadline > 0L) {
+            (state.turnDeadline - System.currentTimeMillis()).coerceIn(0L, turnTotalMs)
+        } else {
+            0L
+        }
+        turnEndsAtElapsed = android.os.SystemClock.elapsedRealtime() + remainingMs
+    }
 
     // ==================== creación / unión ====================
 
     fun hostRoom(context: Context, name: String) {
         resetAll()
         mode = NetMode.HOST
+        val cleanName = name.ifBlank { "Anfitrión" }.take(24)
+        UserPreferences.savePlayerName(cleanName)
         val me = Player(
             id = newId(),
-            name = name.ifBlank { "Anfitrión" }.take(24),
+            name = cleanName,
             isHost = true,
             colorIndex = 0,
         )
@@ -118,8 +165,13 @@ object GameRepository {
         )
         NearbyLink.listener = { ev -> scope.launch { onLinkEvent(ev) } }
         scope.launch(Dispatchers.IO) {
-            val ok = NearbyLink.startHosting(context, me.name)
-            if (!ok) _events.tryEmit(UiEvent.Toast("No se pudo crear la sala: revisa Play Services"))
+            when (val res = NearbyLink.startHosting(context, me.name)) {
+                is NearbyLink.StartResult.Err -> {
+                    _scanStatus.value = ScanStatus.Error(res.reason)
+                    _events.tryEmit(UiEvent.Toast(res.reason))
+                }
+                is NearbyLink.StartResult.Ok -> _scanStatus.value = ScanStatus.Searching
+            }
         }
         _events.tryEmit(UiEvent.GoToLobby)
     }
@@ -127,21 +179,52 @@ object GameRepository {
     fun discoverRooms(context: Context, name: String) {
         resetAll()
         mode = NetMode.CLIENT
-        val me = Player(id = newId(), name = name.ifBlank { "Jugador" }.take(24))
+        val cleanName = name.ifBlank { "Jugador" }.take(24)
+        UserPreferences.savePlayerName(cleanName)
+        val me = Player(id = newId(), name = cleanName)
         _localPlayer.value = me
         _public.value = PublicState(phase = GamePhase.LOBBY, players = listOf(me))
         NearbyLink.listener = { ev -> scope.launch { onLinkEvent(ev) } }
+        _scanStatus.value = ScanStatus.Searching
         scope.launch(Dispatchers.IO) {
-            val ok = NearbyLink.startDiscovering(context, me.name)
-            if (!ok) _events.tryEmit(UiEvent.Toast("No se pudo buscar salas: revisa Play Services"))
+            when (val res = NearbyLink.startDiscovering(context, me.name)) {
+                is NearbyLink.StartResult.Err -> {
+                    _scanStatus.value = ScanStatus.Error(res.reason)
+                    _events.tryEmit(UiEvent.Toast(res.reason))
+                }
+                is NearbyLink.StartResult.Ok -> Unit
+            }
         }
         _events.tryEmit(UiEvent.GoToLobby)
+    }
+
+    /** Reintenta el escaneo tras un error, sin rehacer la sala desde cero. */
+    fun retryScan(context: Context) {
+        if (mode != NetMode.CLIENT) return
+        _scanStatus.value = ScanStatus.Searching
+        scope.launch(Dispatchers.IO) {
+            when (val res = NearbyLink.startDiscovering(context, _localPlayer.value.name)) {
+                is NearbyLink.StartResult.Err -> {
+                    _scanStatus.value = ScanStatus.Error(res.reason)
+                    _events.tryEmit(UiEvent.Toast(res.reason))
+                }
+                is NearbyLink.StartResult.Ok -> Unit
+            }
+        }
     }
 
     fun joinRoom(endpointId: String) {
         if (mode != NetMode.CLIENT) return
         NearbyLink.stopDiscovery()
+        _scanStatus.value = ScanStatus.Connecting(endpointId)
         NearbyLink.connectTo(endpointId)
+    }
+
+    /** Cancela un intento de conexi�n: la fila deja de quedar en spinner eterno. */
+    fun cancelJoin() {
+        if (mode != NetMode.CLIENT) return
+        if (_scanStatus.value is ScanStatus.Connecting) NearbyLink.stopDiscovery()
+        _scanStatus.value = ScanStatus.Searching
     }
 
     /** Juego local en este teléfono: el primer nombre crea la palabra. */
@@ -150,6 +233,7 @@ object GameRepository {
         mode = NetMode.OFFLINE
         val clean = names.map { it.ifBlank { "Jugador" }.take(24) }.take(MAX_PLAYERS)
         require(clean.size >= 2) { "Se necesitan al menos 2 jugadores" }
+        clean.firstOrNull()?.let { UserPreferences.savePlayerName(it) }
         val players = clean.mapIndexed { i, n ->
             Player(id = newId(), name = n, isHost = i == 0, colorIndex = i % MAX_PLAYERS)
         }
@@ -165,9 +249,6 @@ object GameRepository {
 
     // ==================== flujo de ronda ====================
 
-    /**
-     * El creador fija la palabra y arranca la ronda. Solo en modo autoritativo.
-     */
     fun pickWord(raw: String, category: String, hint: String): HangmanEngine.WordValidation {
         val validation = HangmanEngine.validateWord(raw)
         if (validation !is HangmanEngine.WordValidation.Ok) return validation
@@ -182,10 +263,10 @@ object GameRepository {
         secret = validation.normalized
         val ids = s.players.map { it.id }
         val firstTurn = HangmanEngine.nextTurnId(ids, s.creatorId, s.creatorId) ?: s.creatorId
-        val now = SystemClock.elapsedRealtime()
+        val now = System.currentTimeMillis()
         val next = s.copy(
             phase = GamePhase.PLAYING,
-            wordLength = secret.length,
+            wordLength = HangmanEngine.letterCount(secret),
             pattern = patternFor(secret, emptySet()),
             category = category.ifBlank { "General" }.take(24),
             hint = hint.trim().take(120),
@@ -195,6 +276,7 @@ object GameRepository {
             errors = 0,
             turnPlayerId = firstTurn,
             turnDeadline = now + TURN_SECONDS * 1000L,
+            turnDurationMs = TURN_SECONDS * 1000L,
             turnSeconds = TURN_SECONDS,
             lastLetter = null,
             lastPlayerId = null,
@@ -209,7 +291,6 @@ object GameRepository {
         return validation
     }
 
-    /** Letra jugada por el jugador local (o por el jugador en turno en modo offline). */
     fun guess(letter: Char) = guessAs(letter, _localPlayer.value.id)
 
     fun guessAs(letter: Char, playerId: String) {
@@ -224,16 +305,33 @@ object GameRepository {
         }
     }
 
+    /** Arriesgar palabra completa (Todo o Nada). */
+    fun guessFullWord(word: String) = guessFullWordAs(word, _localPlayer.value.id)
+
+    fun guessFullWordAs(word: String, playerId: String) {
+        val normalized = HangmanEngine.normalizeWord(word.trim())
+        if (normalized.length < HangmanEngine.MIN_WORD_LEN) return
+        when (mode) {
+            NetMode.HOST, NetMode.OFFLINE -> applyAuthoritativeFullWordGuess(normalized, playerId)
+            NetMode.CLIENT -> {
+                val host = hostEndpointId ?: return
+                NearbyLink.send(MessageProtocol.guessWord(playerId, normalized), listOf(host))
+            }
+        }
+    }
+
     fun requestHint() = requestHintAs(_localPlayer.value.id)
 
+    /**
+     * La pista es un recurso de la ronda: solo la puede gastar quien tiene el
+     * turno. Antes cualquiera la revelaba para toda la mesa en cualquier momento.
+     */
     fun requestHintAs(playerId: String) {
+        val s = _public.value
+        if (s.phase != GamePhase.PLAYING || s.hintRevealed || s.hint.isBlank()) return
+        if (s.turnPlayerId != playerId) return
         when (mode) {
-            NetMode.HOST, NetMode.OFFLINE -> {
-                val s = _public.value
-                if (s.phase == GamePhase.PLAYING && !s.hintRevealed && s.hint.isNotBlank()) {
-                    setAndBroadcast(s.copy(hintRevealed = true))
-                }
-            }
+            NetMode.HOST, NetMode.OFFLINE -> setAndBroadcast(s.copy(hintRevealed = true))
             NetMode.CLIENT -> {
                 val host = hostEndpointId ?: return
                 NearbyLink.send(MessageProtocol.hint(playerId), listOf(host))
@@ -241,7 +339,6 @@ object GameRepository {
         }
     }
 
-    /** Solo host: expulsa a un jugador. */
     fun kick(playerId: String) {
         if (mode != NetMode.HOST) return
         val endpoint = endpointToPid.entries.firstOrNull { it.value == playerId }?.key
@@ -255,7 +352,6 @@ object GameRepository {
         removePlayer(playerId, announce = true)
     }
 
-    /** Solo autoritativo: vuelve a la elección de palabra para otra ronda. */
     fun rematch() {
         if (!authoritative()) return
         deadlineJob?.cancel()
@@ -280,7 +376,6 @@ object GameRepository {
         )
         setAndBroadcast(next)
         if (mode == NetMode.HOST) {
-            // Reanuncia para aceptar jugadores nuevos entre rondas.
             scope.launch(Dispatchers.IO) {
                 NearbyLink.startHosting(
                     appContext ?: return@launch,
@@ -323,7 +418,6 @@ object GameRepository {
 
     private fun onPeerConnected(endpointId: String) {
         if (mode == NetMode.HOST) {
-            // El cliente se identifica con HELLO; el host le responde con el estado.
             Log.d(TAG, "Extremo conectado: $endpointId (esperando HELLO)")
         } else if (mode == NetMode.CLIENT) {
             if (hostEndpointId == null) {
@@ -341,10 +435,8 @@ object GameRepository {
             val pid = endpointToPid.remove(endpointId) ?: return
             val s = _public.value
             if (s.phase == GamePhase.LOBBY || s.phase == GamePhase.WORD_PICK) {
-                // En sala: se elimina de la lista.
                 removePlayer(pid, announce = true)
             } else {
-                // En partida: se marca desconectado y se reasigna el turno si era el suyo.
                 val players = s.players.map {
                     if (it.id == pid) it.copy(connected = false) else it
                 }
@@ -354,7 +446,8 @@ object GameRepository {
                     next = next.copy(
                         turnPlayerId = HangmanEngine.nextTurnId(ids, s.creatorId, pid)
                             ?: ids.firstOrNull().orEmpty(),
-                        turnDeadline = SystemClock.elapsedRealtime() + TURN_SECONDS * 1000L,
+                        turnDeadline = System.currentTimeMillis() + TURN_SECONDS * 1000L,
+                        turnDurationMs = TURN_SECONDS * 1000L,
                     )
                 }
                 setAndBroadcast(next)
@@ -368,8 +461,19 @@ object GameRepository {
                 suppressPeerLost = false
                 return
             }
+            // El host se perdi�: si solo hab�amos intentado unirnos, volvemos a
+            // escanar en vez de dejar la fila en spinner para siempre.
             if (endpointId == hostEndpointId) {
                 hostEndpointId = null
+                if (_scanStatus.value is ScanStatus.Connecting) {
+                    NearbyLink.startDiscovering(
+                        appContext ?: return,
+                        _localPlayer.value.name,
+                    )
+                    _scanStatus.value = ScanStatus.Searching
+                    _events.tryEmit(UiEvent.Toast("No se pudo conectar con esa sala"))
+                    return
+                }
                 _events.tryEmit(UiEvent.HostGone)
                 resetAll()
                 _events.tryEmit(UiEvent.GoToMenu)
@@ -381,6 +485,7 @@ object GameRepository {
         when (val msg = MessageProtocol.parse(bytes)) {
             is MessageProtocol.NetMessage.Hello -> if (mode == NetMode.HOST) onHello(endpointId, msg)
             is MessageProtocol.NetMessage.Guess -> if (mode == NetMode.HOST) onRemoteGuess(endpointId, msg)
+            is MessageProtocol.NetMessage.GuessWord -> if (mode == NetMode.HOST) onRemoteGuessWord(endpointId, msg)
             is MessageProtocol.NetMessage.Hint -> if (mode == NetMode.HOST) onRemoteHint(endpointId, msg)
             is MessageProtocol.NetMessage.Leave -> if (mode == NetMode.HOST) {
                 val pid = endpointToPid.remove(endpointId)
@@ -405,7 +510,6 @@ object GameRepository {
         val s = _public.value
         val known = s.players.find { it.id == msg.playerId }
         if (known != null) {
-            // Reconexión con el mismo id: se reasocia el extremo, sin duplicar.
             endpointToPid[endpointId] = msg.playerId
             val players = s.players.map {
                 if (it.id == msg.playerId) it.copy(connected = true, name = msg.name.take(24)) else it
@@ -433,20 +537,26 @@ object GameRepository {
     }
 
     private fun onRemoteGuess(endpointId: String, msg: MessageProtocol.NetMessage.Guess) {
-        // Verificación de identidad: el extremo debe corresponder al jugador que dice ser.
         val mapped = endpointToPid[endpointId]
-        if (mapped == null || mapped != msg.playerId) {
-            Log.w(TAG, "GUESS con identidad no verificada: $endpointId")
-            return
-        }
+        if (mapped == null || mapped != msg.playerId) return
         applyAuthoritativeGuess(msg.letter, msg.playerId)
+    }
+
+    private fun onRemoteGuessWord(endpointId: String, msg: MessageProtocol.NetMessage.GuessWord) {
+        val mapped = endpointToPid[endpointId]
+        if (mapped == null || mapped != msg.playerId) return
+        applyAuthoritativeFullWordGuess(msg.word, msg.playerId)
     }
 
     private fun onRemoteHint(endpointId: String, msg: MessageProtocol.NetMessage.Hint) {
         val mapped = endpointToPid[endpointId]
         if (mapped == null || mapped != msg.playerId) return
         val s = _public.value
-        if (s.phase == GamePhase.PLAYING && !s.hintRevealed && s.hint.isNotBlank()) {
+        // El host tambi�n valida el turno: un cliente no debe poder saltarse la
+        // comprobaci�n enviando el mensaje a mano.
+        if (s.phase == GamePhase.PLAYING && !s.hintRevealed && s.hint.isNotBlank() &&
+            s.turnPlayerId == msg.playerId
+        ) {
             setAndBroadcast(s.copy(hintRevealed = true))
         }
     }
@@ -455,6 +565,7 @@ object GameRepository {
         val prev = _public.value.phase
         val next = msg.state
         _public.value = next
+        armLocalClock(next)
         _localPlayer.value = _localPlayer.value.copy(
             score = next.players.find { it.id == _localPlayer.value.id }?.score ?: 0,
         )
@@ -465,10 +576,6 @@ object GameRepository {
 
     // ==================== lógica autoritativa ====================
 
-    /**
-     * Aplica una letra con todas las validaciones: fase, turno, identidad del
-     * turno (el creador no adivina), jugador conectado y letra válida.
-     */
     private fun applyAuthoritativeGuess(letter: Char, playerId: String) {
         val s = _public.value
         if (s.phase != GamePhase.PLAYING) return
@@ -491,7 +598,7 @@ object GameRepository {
             }
         }
 
-        val now = SystemClock.elapsedRealtime()
+        val now = System.currentTimeMillis()
         val next = when {
             res.won -> {
                 players = players.map {
@@ -537,6 +644,7 @@ object GameRepository {
                     pattern = patternFor(secret, res.progress.revealed),
                     turnPlayerId = nextId,
                     turnDeadline = now + TURN_SECONDS * 1000L,
+            turnDurationMs = TURN_SECONDS * 1000L,
                     lastLetter = letter,
                     lastPlayerId = playerId,
                     lastCorrect = res.correct,
@@ -547,13 +655,57 @@ object GameRepository {
         armDeadline()
     }
 
-    /** Vence el turno actual: rota al siguiente o suma error si hay un solo adivinador. */
+    private fun applyAuthoritativeFullWordGuess(guessedWord: String, playerId: String) {
+        val s = _public.value
+        if (s.phase != GamePhase.PLAYING) return
+        if (playerId != s.turnPlayerId) return
+        if (playerId == s.creatorId) return
+        val player = s.players.find { it.id == playerId }
+        if (player == null || !player.connected) return
+
+        val correct = (guessedWord == secret)
+        var players = s.players
+
+        val next = if (correct) {
+            val doubleBonus = WIN_BONUS * 2
+            players = players.map {
+                if (it.id == playerId) it.copy(score = it.score + doubleBonus) else it
+            }
+            s.copy(
+                revealed = secret.toSet(),
+                guessed = s.guessed + secret.toSet(),
+                players = players,
+                phase = GamePhase.ROUND_OVER,
+                pattern = secret,
+                secretWord = secret,
+                turnDeadline = 0L,
+                winnerId = playerId,
+                lastCorrect = true,
+                lastPlayerId = playerId,
+            )
+        } else {
+            // Todo o nada: fallo en palabra completa = derrota inmediata (maxErrors alcanzado)
+            s.copy(
+                errors = s.maxErrors,
+                players = players,
+                phase = GamePhase.ROUND_OVER,
+                pattern = secret,
+                secretWord = secret,
+                turnDeadline = 0L,
+                lastCorrect = false,
+                lastPlayerId = playerId,
+            )
+        }
+        setAndBroadcast(next)
+        armDeadline()
+    }
+
     private fun onDeadline() {
         val s = _public.value
         if (!authoritative() || s.phase != GamePhase.PLAYING) return
         val ids = s.players.filter { it.connected }.map { it.id }
         val guessers = ids.filter { it != s.creatorId }
-        val now = SystemClock.elapsedRealtime()
+        val now = System.currentTimeMillis()
         val next = if (guessers.size <= 1) {
             val errors = s.errors + 1
             if (errors >= s.maxErrors) {
@@ -571,6 +723,7 @@ object GameRepository {
                 s.copy(
                     errors = errors,
                     turnDeadline = now + TURN_SECONDS * 1000L,
+            turnDurationMs = TURN_SECONDS * 1000L,
                     lastLetter = null,
                     lastPlayerId = null,
                     lastCorrect = false,
@@ -582,6 +735,7 @@ object GameRepository {
             s.copy(
                 turnPlayerId = nextId,
                 turnDeadline = now + TURN_SECONDS * 1000L,
+            turnDurationMs = TURN_SECONDS * 1000L,
                 lastLetter = null,
                 lastPlayerId = null,
                 lastCorrect = null,
@@ -591,10 +745,6 @@ object GameRepository {
         armDeadline()
     }
 
-    /**
-     * Arma el temporizador del turno con deadline absoluto: si el host
-     * minimiza la app y vuelve, el deadline ya vencido se procesa de inmediato.
-     */
     private fun armDeadline() {
         deadlineJob?.cancel()
         if (!authoritative()) return
@@ -602,9 +752,8 @@ object GameRepository {
         if (_public.value.phase != GamePhase.PLAYING || deadline <= 0L) return
         val expected = deadline
         deadlineJob = scope.launch {
-            val wait = expected - SystemClock.elapsedRealtime()
+            val wait = expected - System.currentTimeMillis()
             if (wait > 0) delay(wait)
-            // Solo expira si el deadline no cambió (una jugada lo mueve).
             if (_public.value.turnDeadline == expected) onDeadline()
         }
     }
@@ -619,7 +768,8 @@ object GameRepository {
             next = next.copy(
                 turnPlayerId = HangmanEngine.nextTurnId(ids, s.creatorId, playerId)
                     ?: ids.firstOrNull().orEmpty(),
-                turnDeadline = SystemClock.elapsedRealtime() + TURN_SECONDS * 1000L,
+                turnDeadline = System.currentTimeMillis() + TURN_SECONDS * 1000L,
+                turnDurationMs = TURN_SECONDS * 1000L,
             )
         }
         setAndBroadcast(next)
@@ -628,10 +778,45 @@ object GameRepository {
     }
 
     private fun setAndBroadcast(s: PublicState) {
+        val prevPhase = _public.value.phase
         _public.value = s
+        armLocalClock(s)
+
+        if (s.phase == GamePhase.ROUND_OVER && prevPhase == GamePhase.PLAYING) {
+            recordLocalGameOutcome(s)
+        }
+
         if (mode == NetMode.HOST) {
             NearbyLink.send(MessageProtocol.state(s), NearbyLink.connectedPeers)
         }
+    }
+
+    private fun recordLocalGameOutcome(state: PublicState) {
+        val me = _localPlayer.value
+        val mePlayer = state.players.find { it.id == me.id }
+        val won = state.winnerId == me.id
+        val scoreEarned = mePlayer?.score ?: 0
+        val errorsCount = state.errors
+        val secretWord = secret.ifEmpty { state.secretWord.ifEmpty { state.pattern } }
+
+        val newTrophies = UserPreferences.recordMatch(
+            won = won,
+            scoreEarned = scoreEarned,
+            errorsCount = errorsCount,
+            secretWord = secretWord,
+            mode = modeLabel(),
+        )
+
+        newTrophies.forEach { trophyTitle ->
+            _events.tryEmit(UiEvent.Toast("?? �Logro desbloqueado: $trophyTitle!"))
+        }
+    }
+
+    /** Etiqueta legible del modo para el historial: nunca el enum crudo. */
+    private fun modeLabel(): String = when (mode) {
+        NetMode.OFFLINE -> "Juego local"
+        NetMode.HOST -> "Sala (anfitri�n)"
+        NetMode.CLIENT -> "Sala (invitado)"
     }
 
     // ==================== utilidades ====================
@@ -640,6 +825,11 @@ object GameRepository {
 
     fun attachAppContext(context: Context) {
         appContext = context.applicationContext
+        UserPreferences.init(context)
+        val savedName = UserPreferences.getPlayerName()
+        if (savedName.isNotBlank() && (_localPlayer.value.name == "Jugador" || _localPlayer.value.name.isBlank())) {
+            _localPlayer.value = _localPlayer.value.copy(name = savedName)
+        }
     }
 
     private fun resetAll() {
@@ -650,6 +840,12 @@ object GameRepository {
         hostEndpointId = null
         suppressPeerLost = false
         secret = ""
+        turnEndsAtElapsed = 0L
+        turnTotalMs = TURN_SECONDS * 1000L
+        // Sin esto, al volver al men� el estado seguir�a diciendo HOST/CLIENT y
+        // la pantalla se quedar�a en el lobby en vez de volver al men�.
+        mode = NetMode.OFFLINE
+        _scanStatus.value = ScanStatus.Idle
         _foundHosts.value = emptyList()
         _public.value = PublicState()
     }

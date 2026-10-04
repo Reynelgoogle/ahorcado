@@ -26,7 +26,34 @@ class HangmanEngineTest {
         assertTrue(HangmanEngine.validateWord("sol") is HangmanEngine.WordValidation.Err)
         assertTrue(HangmanEngine.validateWord("a".repeat(16)) is HangmanEngine.WordValidation.Err)
         assertTrue(HangmanEngine.validateWord("casa123") is HangmanEngine.WordValidation.Err)
-        assertTrue(HangmanEngine.validateWord("dos palabras") is HangmanEngine.WordValidation.Err)
+        // Los espacios solo se admiten como separador entre palabras.
+        assertTrue(HangmanEngine.validateWord("dos  palabras") is HangmanEngine.WordValidation.Err)
+    }
+
+    @Test
+    fun validateWord_acceptsMultiWordPhrase() {
+        val r = HangmanEngine.validateWord("papa noel")
+        assertTrue(r is HangmanEngine.WordValidation.Ok)
+        assertEquals("PAPA NOEL", (r as HangmanEngine.WordValidation.Ok).normalized)
+        // El límite cuenta letras: 8 letras, no 9 caracteres.
+        assertEquals(8, HangmanEngine.letterCount("PAPA NOEL"))
+    }
+
+    @Test
+    fun letterCount_ignoresSpaces() {
+        assertEquals(4, HangmanEngine.letterCount("CASA"))
+        assertEquals(10, HangmanEngine.letterCount("CASA BLANCA"))
+    }
+
+    @Test
+    fun applyGuess_multiWordIsWonWhenEveryLetterRevealed() {
+        val p = HangmanEngine.RoundProgress(secret = "PAPA NOEL", revealed = setOf('P', 'A', 'O', 'E', 'L'))
+        // Falta la N: todavía no.
+        assertFalse(HangmanEngine.applyGuess(p, 'A').won)
+        val withN = p.copy(revealed = p.revealed + 'N')
+        val r = HangmanEngine.applyGuess(withN, 'N')
+        assertTrue(r.won)
+        assertFalse(r.lost)
     }
 
     @Test

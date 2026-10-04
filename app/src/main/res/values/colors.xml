@@ -1,5 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Fondo del icono adaptativo: azul marino del propio icono. -->
-    <color name="ic_launcher_background">#103D6B</color>
+    <!-- Fondo del icono adaptativo: mismo navy que la app (DoodleColors.Navy). -->
+    <color name="ic_launcher_background">#1B2A5E</color>
+
+    <!-- Navy de la app, usado como windowBackground para evitar el destello
+         negro al arrancar o al rotar. -->
+    <color name="doodle_navy">#1B2A5E</color>
+    <color name="doodle_navy_deep">#121D45</color>
 </resources>

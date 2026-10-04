@@ -64,8 +64,18 @@ data class PublicState(
     val players: List<Player> = emptyList(),
     val creatorId: String = "",
     val turnPlayerId: String = "",
-    /** Momento (SystemClock.elapsedRealtime) en que vence el turno actual. 0 = sin turno. */
+    /**
+     * Momento (System.currentTimeMillis) en que vence el turno actual. 0 = sin turno.
+     *
+     * Solo lo usa el lado autoritativo (host / offline) para armar su job de
+     * expiración. La UI NO debe restarlo contra su propio reloj de pared: cada
+     * dispositivo cuenta los [turnDurationMs] restantes con un reloj monótono
+     * local (ver `GameRepository.turnRemainingSec`), porque los relojes de dos
+     * teléfonos rara vez coinciden.
+     */
     val turnDeadline: Long = 0L,
+    /** Duración total del turno en ms. Sirve para que cada cliente arme su reloj. */
+    val turnDurationMs: Long = 20_000L,
     val turnSeconds: Int = 20,
     val lastLetter: Char? = null,
     val lastPlayerId: String? = null,

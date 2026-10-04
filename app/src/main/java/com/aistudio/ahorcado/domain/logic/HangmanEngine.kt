@@ -11,6 +11,9 @@ object HangmanEngine {
     /** Teclado del juego. */
     const val ALPHABET = "ABCDEFGHIJKLMNÑOPQRSTUVWXYZ"
 
+    /** Caracteres admitidos en la palabra secreta: el alfabeto más el espacio. */
+    const val SECRET_CHARS = "$ALPHABET "
+
     const val MAX_ERRORS = 6
     const val TURN_SECONDS = 20
     const val MAX_PLAYERS = 4
@@ -36,22 +39,37 @@ object HangmanEngine {
         return stripped.replace('\u0001', 'Ñ').uppercase()
     }
 
+    /** Letras de la palabra, sin los espacios que separan frases. */
+    fun lettersOf(word: String): String = word.filter { it != ' ' }
+
+    /** Número de letras de la palabra, sin contar los espacios. */
+    fun letterCount(word: String): Int = lettersOf(word).length
+
     sealed interface WordValidation {
         data class Ok(val normalized: String) : WordValidation
         data class Err(val reason: String) : WordValidation
     }
 
+    /**
+     * Admite palabras simples y frases separadas por un único espacio
+     * ("PAPA NOEL"). El límite de longitud cuenta solo letras, para que un
+     * espacio no consuma cupo ni falsee el mínimo.
+     */
     fun validateWord(raw: String): WordValidation {
         val trimmed = raw.trim()
-        if (trimmed.isEmpty()) return WordValidation.Err("Escribe una palabra")
+        if (trimmed.isEmpty()) return WordValidation.Err("Escribe la palabra")
+        if (trimmed.contains("  ")) {
+            return WordValidation.Err("Deja un solo espacio entre palabras")
+        }
         val normalized = normalizeWord(trimmed)
-        if (normalized.length < MIN_WORD_LEN) {
+        val letters = lettersOf(normalized)
+        if (letters.length < MIN_WORD_LEN) {
             return WordValidation.Err("Mínimo $MIN_WORD_LEN letras")
         }
-        if (normalized.length > MAX_WORD_LEN) {
+        if (letters.length > MAX_WORD_LEN) {
             return WordValidation.Err("Máximo $MAX_WORD_LEN letras")
         }
-        if (!normalized.all { it in ALPHABET }) {
+        if (!letters.all { it in ALPHABET }) {
             return WordValidation.Err("Solo letras (A-Z y Ñ)")
         }
         return WordValidation.Ok(normalized)
@@ -103,7 +121,7 @@ object HangmanEngine {
             revealed = if (correct) progress.revealed + l else progress.revealed,
             errors = if (correct) progress.errors else progress.errors + 1,
         )
-        val won = correct && next.secret.all { it in next.revealed }
+        val won = correct && next.secret.all { it == ' ' || it in next.revealed }
         val lost = !won && next.errors >= maxErrors
         return GuessResult(
             correct = correct,
